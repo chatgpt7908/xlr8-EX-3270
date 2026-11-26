@@ -1,0 +1,5 @@
+.s3cfg
+*secret*.yaml
+q5-app/
+q6-app/
+*.tmp
