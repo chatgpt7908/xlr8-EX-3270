@@ -1,0 +1,5 @@
+mkdir -p ~/bin
+echo 'oc -n openshift-adp exec -i deploy/velero -c velero -- ./velero "$@"' > ~/bin/velero
+chmod +x ~/bin/velero
+source <(~/bin/velero completion bash)
+

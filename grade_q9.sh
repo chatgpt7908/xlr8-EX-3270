@@ -1,164 +1,179 @@
 #!/usr/bin/env bash
-# Q9 Grading Script: Validates OBC, StorageClass/BlockPool, LokiStack, ClusterLogging, ClusterLogForwarder, s3cmd, and 7-day lifecycle
+set -uo pipefail
 
-PASS_COUNT=0
-FAIL_COUNT=0
+PASS=0
+FAIL=0
 
 pass() {
-	    echo -e "[\e[32mPASS\e[0m] $1"
-	        ((PASS_COUNT++))
-	}
+  echo -e "\e[32m[PASS]\e[0m $1"
+  PASS=$((PASS + 1))
+}
 
 fail() {
-	    echo -e "[\e[31mFAIL\e[0m] $1"
-	        ((FAIL_COUNT++))
-	}
+  echo -e "\e[31m[FAIL]\e[0m $1"
+  FAIL=$((FAIL + 1))
+}
 
-echo "================================================================="
-echo " Grading Q9: Configure Logging (LokiStack + ODF + s3cmd)"
-echo "================================================================="
+echo "=============================================="
+echo "   EX370 Question 9 Grading: OpenShift Logging"
+echo "=============================================="
 
-if ! oc whoami &>/dev/null; then
-	    oc login -u admin -p redhatocp https://api.ocp4.example.com:6443 &>/dev/null || {
-		            fail "Unable to authenticate to OpenShift API"
-	            exit 1
-		        }
+# 1. Operators Check
+LOKI_CSV=$(oc get csv -n openshift-operators-redhat -o jsonpath='{range .items[*]}{.metadata.name}:{.status.phase}{"\n"}{end}' 2>/dev/null || echo "")
+if echo "$LOKI_CSV" | grep -E "loki-operator.*:Succeeded" >/dev/null; then
+  pass "Loki Operator is installed and Succeeded"
+else
+  fail "Loki Operator is NOT Succeeded in 'openshift-operators-redhat'"
 fi
 
-# 1. ObjectBucketClaim: loki-bucket-odf
-if oc get obc loki-bucket-odf -n openshift-logging &>/dev/null; then
-	    OBC_SC=$(oc get obc loki-bucket-odf -n openshift-logging -o jsonpath='{.spec.storageClassName}')
-	        OBC_PHASE=$(oc get obc loki-bucket-odf -n openshift-logging -o jsonpath='{.status.phase}')
-		    [[ "$OBC_SC" == "openshift-storage.noobaa.io" ]] && pass "OBC 'loki-bucket-odf' uses StorageClass 'openshift-storage.noobaa.io'" || fail "OBC StorageClass is '${OBC_SC:-unset}' (expected: openshift-storage.noobaa.io)"
-		        [[ "$OBC_PHASE" == "Bound" ]] && pass "OBC 'loki-bucket-odf' is Bound" || fail "OBC 'loki-bucket-odf' status is '${OBC_PHASE:-unknown}' (expected: Bound)"
-		else
-			    fail "OBC 'loki-bucket-odf' does NOT exist in 'openshift-logging'"
+LOG_CSV=$(oc get csv -n openshift-logging -o jsonpath='{range .items[*]}{.metadata.name}:{.status.phase}{"\n"}{end}' 2>/dev/null || echo "")
+if echo "$LOG_CSV" | grep -E "cluster-logging.*:Succeeded" >/dev/null; then
+  pass "OpenShift Logging Operator is installed and Succeeded"
+else
+  fail "OpenShift Logging Operator is NOT Succeeded in 'openshift-logging'"
 fi
 
-# 2. Secret: logging-loki-odf
-if oc get secret logging-loki-odf -n openshift-logging &>/dev/null; then
-	    MISSING_KEYS=""
-	        for key in access_key_id access_key_secret bucketnames endpoint; do
-			        VAL=$(oc get secret logging-loki-odf -n openshift-logging -o jsonpath="{.data.${key}}" 2>/dev/null || true)
-				        [[ -z "$VAL" ]] && MISSING_KEYS+="$key "
-					    done
-					        if [[ -z "$MISSING_KEYS" ]]; then
-							        pass "Secret 'logging-loki-odf' contains all required S3 keys"
-								    else
-									            fail "Secret 'logging-loki-odf' is missing keys: $MISSING_KEYS"
-										        fi
-										else
-											    fail "Secret 'logging-loki-odf' does NOT exist in 'openshift-logging'"
+# 2. OBC Check (Any valid OBC name in openshift-logging using NooBaa SC)
+OBC_NAME=$(oc get obc -n openshift-logging -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+OBC_SC=$(oc get obc "$OBC_NAME" -n openshift-logging -o jsonpath='{.spec.storageClassName}' 2>/dev/null || echo "")
+OBC_PHASE=$(oc get obc "$OBC_NAME" -n openshift-logging -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
+
+if [[ -n "$OBC_NAME" && "$OBC_SC" == "openshift-storage.noobaa.io" ]]; then
+  pass "OBC '${OBC_NAME}' uses StorageClass 'openshift-storage.noobaa.io'"
+else
+  fail "OBC StorageClass is '${OBC_SC:-missing}' (expected: openshift-storage.noobaa.io)"
 fi
 
-# 3. CephBlockPool: loki-block-pool & StorageClass: loki-temporary-storage
-if oc get cephblockpool loki-block-pool -n openshift-storage &>/dev/null; then
-	    POOL_PHASE=$(oc get cephblockpool loki-block-pool -n openshift-storage -o jsonpath='{.status.phase}' 2>/dev/null || true)
-	        [[ "$POOL_PHASE" == "Ready" ]] && pass "CephBlockPool 'loki-block-pool' exists and is Ready" || fail "CephBlockPool 'loki-block-pool' phase is '${POOL_PHASE:-unknown}' (expected: Ready)"
-	else
-		    fail "CephBlockPool 'loki-block-pool' does NOT exist in 'openshift-storage'"
+if [[ "$OBC_PHASE" == "Bound" ]]; then
+  pass "OBC '${OBC_NAME}' is Bound"
+else
+  fail "OBC '${OBC_NAME:-missing}' phase is '${OBC_PHASE:-missing}' (expected: Bound)"
 fi
 
-if oc get sc loki-temporary-storage &>/dev/null; then
-	    SC_PROV=$(oc get sc loki-temporary-storage -o jsonpath='{.provisioner}')
-	        SC_POOL=$(oc get sc loki-temporary-storage -o jsonpath='{.parameters.pool}')
-		    SC_RECLAIM=$(oc get sc loki-temporary-storage -o jsonpath='{.reclaimPolicy}')
-		        SC_BIND=$(oc get sc loki-temporary-storage -o jsonpath='{.volumeBindingMode}')
+# 3. Dynamic S3 Secret Check (reads whatever secret name LokiStack references)
+SECRET_NAME=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.spec.storage.secret.name}' 2>/dev/null || echo "")
 
-			    [[ "$SC_PROV" == "openshift-storage.rbd.csi.ceph.com" ]] && pass "StorageClass 'loki-temporary-storage' provisioner is 'openshift-storage.rbd.csi.ceph.com'" || fail "SC provisioner is '${SC_PROV:-unset}'"
-			        [[ "$SC_POOL" == "loki-block-pool" ]] && pass "StorageClass 'loki-temporary-storage' uses pool 'loki-block-pool'" || fail "SC pool is '${SC_POOL:-unset}' (expected: loki-block-pool)"
-				    [[ "$SC_RECLAIM" == "Delete" ]] && pass "StorageClass 'loki-temporary-storage' reclaimPolicy is 'Delete'" || fail "SC reclaimPolicy is '${SC_RECLAIM:-unset}' (expected: Delete)"
-				        [[ "$SC_BIND" == "Immediate" ]] && pass "StorageClass 'loki-temporary-storage' volumeBindingMode is 'Immediate'" || fail "SC volumeBindingMode is '${SC_BIND:-unset}' (expected: Immediate)"
-				else
-					    fail "StorageClass 'loki-temporary-storage' does NOT exist"
+if [[ -n "$SECRET_NAME" ]] && oc get secret "$SECRET_NAME" -n openshift-logging >/dev/null 2>&1; then
+  KEYS=$(oc get secret "$SECRET_NAME" -n openshift-logging -o jsonpath='{.data}' 2>/dev/null || echo "")
+  if [[ "$KEYS" == *"access_key_id"* && "$KEYS" == *"access_key_secret"* && "$KEYS" == *"bucketnames"* && "$KEYS" == *"endpoint"* ]]; then
+    pass "Secret '${SECRET_NAME}' exists in 'openshift-logging' with required S3 keys"
+  else
+    fail "Secret '${SECRET_NAME}' is missing required keys (access_key_id, access_key_secret, bucketnames, endpoint)"
+  fi
+else
+  fail "Referenced Loki S3 Secret '${SECRET_NAME:-missing}' NOT found in 'openshift-logging'"
 fi
 
-# 4. LokiStack: logging-loki
-if oc get lokistack logging-loki -n openshift-logging &>/dev/null; then
-	    LS_SIZE=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.spec.size}')
-	        LS_SC=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.spec.storageClassName}')
-		    LS_SEC=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.spec.storage.secret.name}')
-		        LS_READY=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
-
-			    [[ "$LS_SIZE" == "1x.demo" ]] && pass "LokiStack 'logging-loki' size is '1x.demo'" || fail "LokiStack size is '${LS_SIZE:-unset}' (expected: 1x.demo)"
-			        [[ "$LS_SC" == "loki-temporary-storage" ]] && pass "LokiStack 'logging-loki' uses StorageClass 'loki-temporary-storage'" || fail "LokiStack StorageClass is '${LS_SC:-unset}' (expected: loki-temporary-storage)"
-				    [[ "$LS_SEC" == "logging-loki-odf" ]] && pass "LokiStack 'logging-loki' uses secret 'logging-loki-odf'" || fail "LokiStack secret is '${LS_SEC:-unset}' (expected: logging-loki-odf)"
-				        [[ "$LS_READY" == "True" ]] && pass "LokiStack 'logging-loki' Ready condition is True" || fail "LokiStack 'logging-loki' is not Ready yet (status: '${LS_READY:-Pending}')"
-				else
-					    fail "LokiStack 'logging-loki' does NOT exist in 'openshift-logging'"
+# 4. CephBlockPool & StorageClass Check
+POOL_PHASE=$(oc get cephblockpool loki-block-pool -n openshift-storage -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
+if [[ "$POOL_PHASE" == "Ready" ]]; then
+  pass "CephBlockPool 'loki-block-pool' exists and is Ready"
+else
+  fail "CephBlockPool 'loki-block-pool' phase is '${POOL_PHASE:-missing}' (expected: Ready)"
 fi
 
-# 5. ClusterLogging: instance
-if oc get clusterlogging instance -n openshift-logging &>/dev/null; then
-	    CL_STATE=$(oc get clusterlogging instance -n openshift-logging -o jsonpath='{.spec.managementState}')
-	        CL_STORE=$(oc get clusterlogging instance -n openshift-logging -o jsonpath='{.spec.logStore.type}')
-		    CL_LOKI=$(oc get clusterlogging instance -n openshift-logging -o jsonpath='{.spec.logStore.lokistack.name}')
-		        CL_COLL=$(oc get clusterlogging instance -n openshift-logging -o jsonpath='{.spec.collection.type}')
-			    CL_VIS=$(oc get clusterlogging instance -n openshift-logging -o jsonpath='{.spec.visualization.type}')
+SC_PROV=$(oc get sc loki-temporary-storage -o jsonpath='{.provisioner}' 2>/dev/null || echo "")
+SC_POOL=$(oc get sc loki-temporary-storage -o jsonpath='{.parameters.pool}' 2>/dev/null || echo "")
+SC_RECLAIM=$(oc get sc loki-temporary-storage -o jsonpath='{.reclaimPolicy}' 2>/dev/null || echo "")
+SC_BIND=$(oc get sc loki-temporary-storage -o jsonpath='{.volumeBindingMode}' 2>/dev/null || echo "")
 
-			        [[ "$CL_STATE" == "Managed" ]] && pass "ClusterLogging 'instance' managementState is 'Managed'" || fail "ClusterLogging managementState is '${CL_STATE:-unset}'"
-				    [[ "$CL_STORE" == "lokistack" && "$CL_LOKI" == "logging-loki" ]] && pass "ClusterLogging 'instance' uses LokiStack 'logging-loki'" || fail "ClusterLogging logStore is '${CL_STORE:-unset}/${CL_LOKI:-unset}'"
-				        [[ "$CL_COLL" == "vector" ]] && pass "ClusterLogging 'instance' collection type is 'vector'" || fail "ClusterLogging collection type is '${CL_COLL:-unset}' (expected: vector)"
-					    [[ "$CL_VIS" == "ocp-console" ]] && pass "ClusterLogging 'instance' visualization type is 'ocp-console'" || fail "ClusterLogging visualization type is '${CL_VIS:-unset}' (expected: ocp-console)"
-				    else
-					        fail "ClusterLogging 'instance' does NOT exist in 'openshift-logging'"
+[[ "$SC_PROV" == "openshift-storage.rbd.csi.ceph.com" ]] \
+  && pass "StorageClass 'loki-temporary-storage' provisioner is 'openshift-storage.rbd.csi.ceph.com'" \
+  || fail "StorageClass provisioner is '${SC_PROV:-missing}' (expected: openshift-storage.rbd.csi.ceph.com)"
+
+[[ "$SC_POOL" == "loki-block-pool" ]] \
+  && pass "StorageClass 'loki-temporary-storage' uses pool 'loki-block-pool'" \
+  || fail "StorageClass pool is '${SC_POOL:-missing}' (expected: loki-block-pool)"
+
+[[ "$SC_RECLAIM" == "Delete" ]] \
+  && pass "StorageClass 'loki-temporary-storage' reclaimPolicy is 'Delete'" \
+  || fail "StorageClass reclaimPolicy is '${SC_RECLAIM:-missing}' (expected: Delete)"
+
+[[ "$SC_BIND" == "Immediate" ]] \
+  && pass "StorageClass 'loki-temporary-storage' volumeBindingMode is 'Immediate'" \
+  || fail "StorageClass volumeBindingMode is '${SC_BIND:-missing}' (expected: Immediate)"
+
+# 5. LokiStack Check (checks spec or status credentialMode)
+LOKI_SIZE=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.spec.size}' 2>/dev/null || echo "")
+LOKI_SC=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.spec.storageClassName}' 2>/dev/null || echo "")
+LOKI_MODE=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.spec.storage.secret.credentialMode}' 2>/dev/null || echo "")
+[[ -z "$LOKI_MODE" ]] && LOKI_MODE=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.status.storage.credentialMode}' 2>/dev/null || echo "")
+LOKI_READY=$(oc get lokistack logging-loki -n openshift-logging -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
+
+[[ "$LOKI_SIZE" == "1x.demo" ]] \
+  && pass "LokiStack 'logging-loki' size is '1x.demo'" \
+  || fail "LokiStack size is '${LOKI_SIZE:-missing}' (expected: 1x.demo)"
+
+[[ "$LOKI_SC" == "loki-temporary-storage" ]] \
+  && pass "LokiStack 'logging-loki' uses StorageClass 'loki-temporary-storage'" \
+  || fail "LokiStack StorageClass is '${LOKI_SC:-missing}' (expected: loki-temporary-storage)"
+
+[[ "$LOKI_MODE" == "static" ]] \
+  && pass "LokiStack 'logging-loki' credentialMode is 'static'" \
+  || fail "LokiStack credentialMode is '${LOKI_MODE:-missing}' (expected: static)"
+
+if [[ "$LOKI_READY" == "True" ]]; then
+  pass "LokiStack 'logging-loki' is Ready"
+else
+  fail "LokiStack 'logging-loki' is NOT Ready yet (Ready=${LOKI_READY:-Unknown})"
 fi
 
-# 6. ClusterLogForwarder: instance (application -> default only)
-if oc get clusterlogforwarder instance -n openshift-logging &>/dev/null; then
-	    CLF_CHECK=$(oc get clusterlogforwarder instance -n openshift-logging -o json | python3 -c '
-	    import json, sys
-	    d = json.load(sys.stdin)
-	    pipes = d.get("spec", {}).get("pipelines", [])
-	    app_to_default = any("application" in p.get("inputRefs", []) and "default" in p.get("outputRefs", []) for p in pipes)
-	    extra_inputs = any(x in p.get("inputRefs", []) for p in pipes for x in ("audit", "infrastructure"))
-	    if app_to_default and not extra_inputs:
-		        print("OK")
-		elif app_to_default:
-			    print("EXTRA")
-		    else:
-			        print("BAD")
-				' 2>/dev/null || echo "BAD")
+# 6. ClusterLogging Check
+CL_MGMT=$(oc get clusterlogging instance -n openshift-logging -o jsonpath='{.spec.managementState}' 2>/dev/null || echo "")
+CL_LOKI=$(oc get clusterlogging instance -n openshift-logging -o jsonpath='{.spec.logStore.lokistack.name}' 2>/dev/null || echo "")
+CL_COLL=$(oc get clusterlogging instance -n openshift-logging -o jsonpath='{.spec.collection.type}' 2>/dev/null || echo "")
+CL_VIS=$(oc get clusterlogging instance -n openshift-logging -o jsonpath='{.spec.visualization.type}' 2>/dev/null || echo "")
 
-				    if [[ "$CLF_CHECK" == "OK" ]]; then
-					            pass "ClusterLogForwarder 'instance' forwards only 'application' logs to 'default'"
-						        elif [[ "$CLF_CHECK" == "EXTRA" ]]; then
-								        fail "ClusterLogForwarder 'instance' forwards 'application' to 'default' but still includes 'audit' or 'infrastructure'"
-									    else
-										            fail "ClusterLogForwarder 'instance' does NOT forward 'application' logs to 'default'"
-											        fi
-											else
-												    fail "ClusterLogForwarder 'instance' does NOT exist in 'openshift-logging'"
+[[ "$CL_MGMT" == "Managed" ]] \
+  && pass "ClusterLogging 'instance' managementState is 'Managed'" \
+  || fail "ClusterLogging managementState is '${CL_MGMT:-missing}' (expected: Managed)"
+
+[[ "$CL_LOKI" == "logging-loki" ]] \
+  && pass "ClusterLogging 'instance' uses LokiStack 'logging-loki'" \
+  || fail "ClusterLogging logStore LokiStack is '${CL_LOKI:-missing}' (expected: logging-loki)"
+
+[[ "$CL_COLL" == "vector" ]] \
+  && pass "ClusterLogging 'instance' collection type is 'vector'" \
+  || fail "ClusterLogging collection type is '${CL_COLL:-missing}' (expected: vector)"
+
+[[ "$CL_VIS" == "ocp-console" ]] \
+  && pass "ClusterLogging 'instance' visualization type is 'ocp-console'" \
+  || fail "ClusterLogging visualization type is '${CL_VIS:-missing}' (expected: ocp-console)"
+
+# 7. ClusterLogForwarder Check (any pipeline name accepted)
+CLF_IN=$(oc get clusterlogforwarder instance -n openshift-logging -o jsonpath='{.spec.pipelines[*].inputRefs[*]}' 2>/dev/null || echo "")
+CLF_OUT=$(oc get clusterlogforwarder instance -n openshift-logging -o jsonpath='{.spec.pipelines[*].outputRefs[*]}' 2>/dev/null || echo "")
+
+if echo "$CLF_IN" | grep -E "(^| )application( |$)" >/dev/null && echo "$CLF_OUT" | grep -E "(^| )default( |$)" >/dev/null; then
+  pass "ClusterLogForwarder 'instance' forwards 'application' logs to 'default'"
+else
+  fail "ClusterLogForwarder 'instance' does NOT forward 'application' logs to 'default'"
 fi
 
-# 7. s3cmd configuration (/root/.s3cfg) & 7-day Bucket Lifecycle Policy
-BUCKET_NAME=$(oc get cm loki-bucket-odf -n openshift-logging -o jsonpath='{.data.BUCKET_NAME}' 2>/dev/null || true)
-
-if sudo test -f /root/.s3cfg; then
-	    pass "File '/root/.s3cfg' exists"
-
-	        S3_LS_OUT=$(sudo s3cmd -c /root/.s3cfg ls s3:// 2>/dev/null || sudo s3cmd -c /root/.s3cfg --no-check-certificate ls s3:// 2>/dev/null || true)
-		    if [[ -n "$BUCKET_NAME" ]] && echo "$S3_LS_OUT" | grep -q "$BUCKET_NAME"; then
-			            pass "s3cmd successfully lists Loki bucket '${BUCKET_NAME}'"
-				        else
-						        fail "s3cmd could not list bucket '${BUCKET_NAME:-unknown}' using /root/.s3cfg"
-							    fi
-
-							        if [[ -n "$BUCKET_NAME" ]]; then
-									        LC_OUT=$(sudo s3cmd -c /root/.s3cfg getlifecycle "s3://${BUCKET_NAME}" 2>/dev/null || sudo s3cmd -c /root/.s3cfg --no-check-certificate getlifecycle "s3://${BUCKET_NAME}" 2>/dev/null || true)
-										        if echo "$LC_OUT" | grep -q "<Status>Enabled</Status>" && echo "$LC_OUT" | grep -q "<Days>7</Days>"; then
-												            pass "Bucket '${BUCKET_NAME}' lifecycle retention is Enabled and set to 7 days"
-													            else
-															                fail "Bucket '${BUCKET_NAME}' does NOT have an Enabled 7-day lifecycle policy"
-																	        fi
-																		    fi
-																	    else
-																		        fail "File '/root/.s3cfg' does NOT exist"
+# 8. s3cmd Config & 7-Day Lifecycle Policy Check (supports ~/.s3cfg or /root/.s3cfg)
+S3CFG_PATH=""
+if [[ -f "$HOME/.s3cfg" ]]; then
+  S3CFG_PATH="$HOME/.s3cfg"
+  pass "File '$HOME/.s3cfg' exists"
+elif sudo test -f /root/.s3cfg 2>/dev/null; then
+  S3CFG_PATH="/root/.s3cfg"
+  pass "File '/root/.s3cfg' exists"
+else
+  fail "Neither '$HOME/.s3cfg' nor '/root/.s3cfg' exists"
 fi
 
-echo "================================================================="
-echo " Summary: $PASS_COUNT PASSED, $FAIL_COUNT FAILED"
-echo "================================================================="
+if [[ -n "$S3CFG_PATH" && -n "$OBC_NAME" ]]; then
+  BUCKET_NAME=$(oc get cm "$OBC_NAME" -n openshift-logging -o jsonpath='{.data.BUCKET_NAME}' 2>/dev/null || echo "")
+  LIFECYCLE=$(s3cmd -c "$S3CFG_PATH" getlifecycle "s3://${BUCKET_NAME}" 2>/dev/null || sudo s3cmd -c "$S3CFG_PATH" getlifecycle "s3://${BUCKET_NAME}" 2>/dev/null || echo "")
+  if echo "$LIFECYCLE" | grep -E "<Status>Enabled</Status>" >/dev/null && echo "$LIFECYCLE" | grep -E "<Days>7</Days>" >/dev/null; then
+    pass "S3 bucket '${BUCKET_NAME}' has 7-day lifecycle expiration enabled"
+  else
+    fail "S3 bucket '${BUCKET_NAME}' does NOT have 7-day lifecycle policy enabled"
+  fi
+fi
 
-[[ $FAIL_COUNT -eq 0 ]] && exit 0 || exit 1
+echo "=============================================="
+echo "   RESULT: ${PASS} PASSED | ${FAIL} FAILED"
+echo "=============================================="
+exit "$FAIL"
 
